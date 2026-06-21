@@ -13,9 +13,12 @@ from google.api_core.exceptions import ResourceExhausted
 import ollama
 import openai
 import anthropic
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
 
 _LLM_PROVIDER = flags.DEFINE_string(
-    'llm_provider', None, 'LLM Provider to use e.g. google, openai, anthropic, ollama')
+    'llm_provider', None, 'LLM Provider to use e.g. google, openai, anthropic, ollama, deepseek')
 _LLM_MODEL = flags.DEFINE_string(
     'llm_model', None, 'LLM Model to use e.g gemini-2.0-flash, gpt-4.1')
 _OUTPUT_DIR = flags.DEFINE_string(
@@ -43,7 +46,7 @@ async def send_code_to_llm(system_instructions, files_data, llm_client=None):
             elif "ollama" in _LLM_PROVIDER.value:
                 response = ollama.generate(model=_LLM_MODEL.value, format="json", prompt=complete_prompt)
                 return response.response
-            elif "openai" in _LLM_PROVIDER.value:
+            elif "openai" in _LLM_PROVIDER.value or "deepseek" in _LLM_PROVIDER.value:
                 chat_completion = llm_client.chat.completions.create(
                     messages=[
                         {"role": "system", "content": system_instructions},
@@ -61,7 +64,10 @@ async def send_code_to_llm(system_instructions, files_data, llm_client=None):
                         {"role": "user", "content": files_data}
                     ]
                 )
-                return message.content[0].text
+                # Skip ThinkingBlock (reasoning models like DeepSeek) and return first text block
+                for block in message.content:
+                    if block.type == "text":
+                        return block.text
         except ResourceExhausted as e:
             print(f"Rate limit error: {e}")
             print(f"Retrying in {retry_delay} seconds (attempt {attempt + 1}/{max_retries})...")
@@ -75,40 +81,95 @@ async def send_code_to_llm(system_instructions, files_data, llm_client=None):
 output_data_lock = threading.Lock()
 output_data = defaultdict(list)
 
-def process_response_vuln(response_text,file_path):
-    with output_data_lock:
-        #Removing JSON block from LLM response to process
-        response_text = response_text.replace("```json", "").replace("```", "").strip()
-        data = json.loads(response_text)
+_SCHEMA_VULN_HINT = (
+    '{"Vulnerabilities": [{'
+    '"Vulnerability Type": "string", '
+    '"Vulnerable Code": "string", '
+    '"Vulnerability Impact": "string"'
+    '}]}'
+)
+_SCHEMA_CODE_HINT = '{"Code": "string"}'
 
-        # 2. Read the Security Vulnerabilities section
-        vulnerabilities = data.get('Vulnerabilities', [])
-        
-        #Only process files where vulns have been identified
+_CORRECTION_PREFIX = (
+    "Your previous response did not produce valid JSON matching the required schema.\n"
+    "Error: {error}\n\n"
+    "Required JSON schema:\n{schema}\n\n"
+    "Your invalid output:\n{output}\n\n"
+    "Analyze the source code again and return ONLY a valid JSON response in a ```json code block. "
+    "No text before or after the JSON block."
+)
+
+def _parse_and_validate_vuln(response_text):
+    cleaned = response_text.replace("```json", "").replace("```", "").strip()
+    data = json.loads(cleaned)
+    if "Vulnerabilities" not in data:
+        raise ValueError("Missing required key 'Vulnerabilities'")
+    if not isinstance(data["Vulnerabilities"], list):
+        raise ValueError("'Vulnerabilities' must be an array")
+    for i, item in enumerate(data["Vulnerabilities"]):
+        for key in ("Vulnerability Type", "Vulnerable Code", "Vulnerability Impact"):
+            if key not in item:
+                raise ValueError(f"Entry {i}: missing required key '{key}'")
+            if not isinstance(item[key], str):
+                raise ValueError(f"Entry {i}: '{key}' must be a string")
+    return data
+
+def _parse_and_validate_code(response_text):
+    cleaned = response_text.replace("```json", "").replace("```", "").strip()
+    data = json.loads(cleaned)
+    if "Code" not in data:
+        raise ValueError("Missing required key 'Code'")
+    if not isinstance(data["Code"], str):
+        raise ValueError("'Code' must be a string")
+    return data
+
+async def _send_and_validate(system_instructions, files_data, llm_client, validator, schema_hint):
+    MAX_FIX_ATTEMPTS = 2
+    response = await send_code_to_llm(system_instructions, files_data, llm_client)
+    for attempt in range(MAX_FIX_ATTEMPTS + 1):
+        if response is None:
+            return None
+        try:
+            return validator(response)
+        except (json.JSONDecodeError, ValueError, KeyError) as e:
+            if attempt == MAX_FIX_ATTEMPTS:
+                print(f"[WARN] Invalid JSON after {MAX_FIX_ATTEMPTS + 1} attempts: {e}. Skipping file.")
+                return None
+            print(f"[WARN] Invalid JSON (attempt {attempt + 1}/{MAX_FIX_ATTEMPTS + 1}): {e}. Requesting correction...")
+            correction = _CORRECTION_PREFIX.format(error=str(e), schema=schema_hint, output=response)
+            response = await send_code_to_llm(correction, files_data, llm_client)
+    return None
+
+def process_response_vuln(parsed_data, file_path):
+    with output_data_lock:
+        vulnerabilities = parsed_data.get('Vulnerabilities', [])
         if len(vulnerabilities) > 0:
             output_data[file_path].extend(vulnerabilities)
 
-def process_response_code(response_text,file_path,output_dir):
+def process_response_code(parsed_data, file_path, output_dir):
     with output_data_lock:
-        #Removing JSON block from LLM response to process
-        response_text = response_text.replace("```json", "").replace("```", "").strip()
-        data = json.loads(response_text)
-
-        #Read the code between Java code block
-        java_code = data.get('Code', '')
-        create_unobfuscated_code_files(output_dir,file_path,java_code)
+        java_code = parsed_data.get('Code', '')
+        create_unobfuscated_code_files(output_dir, file_path, java_code)
 
 def create_unobfuscated_code_files(code_output_directory, file_path, java_code):
-    
-    # Extract directory path from file path
-    directory = os.path.join(code_output_directory,os.path.dirname(file_path))
-    # Create directories recursively, if they don't exist
-    if not os.path.exists(directory):
-        os.makedirs(directory, exist_ok=True)
+    # Compute path relative to one of the source dirs so the package structure
+    # is preserved without re-nesting the output_dir prefix inside itself.
+    rel_path = file_path
+    for source_dir in _SOURCE_DIR.value:
+        try:
+            candidate = os.path.relpath(file_path, source_dir)
+            # relpath can produce "../..." paths when dirs diverge — skip those
+            if not candidate.startswith(".."):
+                rel_path = candidate
+                break
+        except ValueError:
+            continue
 
-    # Create the file
-    full_file_path = os.path.join(code_output_directory, file_path)
-    with open(full_file_path, 'a+',encoding="utf-8") as output_file:
+    directory = os.path.join(code_output_directory, os.path.dirname(rel_path))
+    os.makedirs(directory, exist_ok=True)
+
+    full_file_path = os.path.join(code_output_directory, rel_path)
+    with open(full_file_path, 'w', encoding="utf-8") as output_file:
         output_file.write(java_code)
 
 def find_java_files(directory):
@@ -137,22 +198,21 @@ def read_file_content(file_path):
     return content
 
 async def process_code_files(semaphore, file_path, llm_client):
-    
+
     async with semaphore:
         try:
             print(f"Processing file with LLM - {file_path}")
-            
-            #Read the code file
+
             content = read_file_content(file_path)
 
-            # Sending instructions to find vuln
-            response = await send_code_to_llm(prompt_vuln, content, llm_client)
-            process_response_vuln(response, file_path)
-            
-            # Sending instructions to deobfuscate code
+            parsed = await _send_and_validate(prompt_vuln, content, llm_client, _parse_and_validate_vuln, _SCHEMA_VULN_HINT)
+            if parsed is not None:
+                process_response_vuln(parsed, file_path)
+
             if (_SAVE_CODE.value):
-                response = await send_code_to_llm(prompt_deobfuscate, content, llm_client)
-                process_response_code(response, file_path, _OUTPUT_DIR.value)
+                parsed = await _send_and_validate(prompt_deobfuscate, content, llm_client, _parse_and_validate_code, _SCHEMA_CODE_HINT)
+                if parsed is not None:
+                    process_response_code(parsed, file_path, _OUTPUT_DIR.value)
         except Exception as e:
             print(f"Error processing file {file_path}: {e}")
             traceback.print_exc()
@@ -176,10 +236,11 @@ async def main(argv: Sequence[str]) -> None:
     
     llm_client = None
     api_key = os.environ.get('API_KEY')
-    
+    base_url = os.environ.get('LLM_BASE_URL') or None  # None = use provider default
+
     if _LLM_PROVIDER.value is None:
         raise app.UsageError(
-                f'Usage: Model provider is required e.g google, anthropic, openai, ollama'
+                f'Usage: Model provider is required e.g google, anthropic, openai, ollama, deepseek'
             )
     elif "ollama" not in _LLM_PROVIDER.value and api_key is None: # Ollama does not require an API key
         raise app.UsageError(
@@ -187,16 +248,20 @@ async def main(argv: Sequence[str]) -> None:
             )
     elif _LLM_MODEL.value is None:
         raise app.UsageError(
-                f'Usage: Model name is required e.g gemini-1.5-flash, gpt-4.1, llama3.2'
+                f'Usage: Model name is required e.g gemini-1.5-flash, gpt-4.1, llama3.2, deepseek-v4-flash'
             )
-    
+
     if "google" in _LLM_PROVIDER.value:
         genai.configure(api_key=api_key)
         llm_client = genai.GenerativeModel(_LLM_MODEL.value)
     elif "openai" in _LLM_PROVIDER.value:
-        llm_client = openai.OpenAI(api_key=api_key)
+        llm_client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    elif "deepseek" in _LLM_PROVIDER.value:
+        # DeepSeek is OpenAI-compatible; default base URL is https://api.deepseek.com
+        deepseek_url = base_url or "https://api.deepseek.com"
+        llm_client = openai.OpenAI(api_key=api_key, base_url=deepseek_url)
     elif "anthropic" in _LLM_PROVIDER.value:
-        llm_client = anthropic.Anthropic(api_key=api_key)
+        llm_client = anthropic.Anthropic(api_key=api_key, base_url=base_url)
     elif "ollama" in _LLM_PROVIDER.value:
         llm_client = None #We don't need to do anything
     else:

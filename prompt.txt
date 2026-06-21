@@ -41,6 +41,7 @@ Now, Generate a JSON output with the following structure:
 Output Instructions:
 - Strictly adhere to the provided JSON schema.
 - Do not add any explanation or text before or after the JSON object.
+- All text values in the JSON output (vulnerability descriptions, impacts, type names) must be written in English, regardless of the language present in the source code.
 - The Output is a JSON object represented in a JSON code block. "Vulnerabilities" key is an array of object for the security vulnerabilities identified where,
   * "Vulnerability Type" key will contain the type or category of vulnerability identified as the value.
   * "Vulnerable Code" key will contain the specific vulnerable code snippet and the line number of the vulnerable code  as the value. 
