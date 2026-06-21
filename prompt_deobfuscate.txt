@@ -8,9 +8,10 @@ Please analyze the given files and provide its Java Equivalent Code.
 
 Important instructions:
 * Deobfuscate the code while preserving its functionality and structure but do not truncate code.
-* Rename variables and methods to improve readability (e.g., `a` to `userName`). Do not change the class name.
-* Add detailed comment at the top summarizing the class's purpose.
-* Add detailed comments within each method/function explaining the logic of the code.
+* Rename variables and methods to improve readability using English identifiers (e.g., `a` to `userName`). Do not change the class name.
+* Add detailed comment at the top summarizing the class's purpose. Write all comments in English.
+* Add detailed comments within each method/function explaining the logic of the code. Write all comments in English.
+* Do NOT translate or modify any string literals, constants, or values that already exist in the original source code — preserve them exactly as they appear.
 
 Example:
 
